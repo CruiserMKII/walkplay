@@ -1,54 +1,87 @@
-# WalkPlay PEQ (Parametric Equalizer) — offline, for hidws integration.
+# WalkPlay EQ (Rust)
 
-This repository is a self-contained, offline copy of the [WalkPlay PEQ web app](https://peq.szwalkplay.com/) (`https://peq.szwalkplay.com/`) wrapped in a [Vite](https://vitejs.dev/) project so it can be run locally and deployed to **GitHub Pages**. It optionally allows [`hidws`](https://github.com/Ircama/hidws) WebSocket backend integration, so that the DAC device can be physically connected to a Linux system other than locally. (Through the *hidws* Linux HID/WebSocket gateway, the Linux system communicates with the browser via WebSocket.)
+A native Windows 11 app for WalkPlay-based USB DAC dongles: an 8-band parametric EQ, pre-gain, DAC filter and channel settings. It's a Rust port of the [WalkPlay PEQ web app](https://github.com/Ircama/walkplay).
 
-The app lets you control a WalkPlay audio device (parametric equalizer, DAC filters, firmware version, etc.) directly in the browser. The portal itself no longer requires a WalkPlay account. Logging in to https://peq.szwalkplay.com/ is optional, to populate the configuration of the "EQ Effect" parameters with online data (DEF, CUSTOM, ONLINE, SHARE).
+The web app needs Chrome/Edge with WebHID. This app talks to the dongle directly over USB HID, so there's no browser, server or internet connection involved. It's a single portable `.exe` (about 6 MB) that only uses DLLs built into Windows.
 
-Tested device: TTGK Technology Hi-MAX Audio dongle featuring a CB1200AU DAC (including a +/-10dB 8-band equalizer).
+Tested design target: **CB chip family**, for example the TTGK Hi-MAX dongle with a CB1200AU DAC.
 
-## Getting started
+## Features
 
-```bash
-npm install        # install the Vite toolchain
-npm run dev        # start the dev server
+- **8-band parametric EQ**: peak, low/high shelf, low/high pass. Frequency 20 Hz–20 kHz, Q 0.1–10, gain ±10 dB.
+- **Interactive response graph**: drag a band's dot to set frequency and gain, and scroll over it to change Q. The graph shows each band's curve and the combined curve.
+- **Live preview**: edits go to the dongle as you make them (held in RAM). **Save to device** writes them to the dongle's flash so they survive unplugging.
+- **Pre-gain** (the "DAC EQ volume" slider), -16 to +6 dB, with a warning when the EQ might clip.
+- **Presets**: five built-in presets, plus your own saved presets.
+- **AutoEQ / Equalizer APO import and export** (`ParametricEQ.txt`), so you can load headphone corrections from [AutoEQ](https://autoeq.app).
+- **DAC settings**:
+  - Digital filter (FAST-LL, FAST-PC, SLOW-LL, SLOW-PC, NON-OS)
+  - Class-H/Class-AB working mode
+  - Low/High output gain
+  - L/R channel balance
+  - Noise reduction (ENC), on devices that have it
+  - Factory reset
+- **HID log**: every TX/RX report with a timestamp, which helps with debugging or adding support for new devices.
+
+Settings and presets are saved to `%APPDATA%\WalkPlayEQ\settings.json`.
+
+## Using it
+
+1. Plug in the dongle and run `WalkPlayEQ.exe`. No driver is needed, because Windows' built-in HID driver handles it.
+2. Pick the device from the list and click **Connect**. If it isn't listed, tick **All HID**. If it shows up more than once, choose the entry whose usage page is `FFxx` (vendor-defined).
+3. Edit the EQ. With **Live preview** on, you hear each change straight away. Click **Save to device** to keep it.
+
+The dongle can't send its stored EQ back to the computer. The app shows the last EQ you worked on, and the status bar tells you when it hasn't been sent to the dongle yet.
+
+Windows SmartScreen may warn the first time you run the exe, because it isn't code-signed. Click **More info → Run anyway**.
+
+### Troubleshooting
+
+- **No window appears:** check `%APPDATA%\WalkPlayEQ\walkplay.log`. It records each startup step and any error, and the previous run is kept in `walkplay.old.log`. Startup errors (for example OpenGL problems) and crashes also show a message box.
+- **"Scanning USB devices is taking a long time":** another USB device isn't answering HID queries. The app stays usable while it waits. By default it only queries WalkPlay vendor IDs, so avoid ticking **All HID** unless you need it.
+
+## Building
+
+On Windows, with the stable [Rust toolchain](https://rustup.rs) (MSVC):
+
+```powershell
+cargo build --release
+# -> target\release\WalkPlayEQ.exe
 ```
 
-Then open **http://localhost:5173/walkplay/**.
+Run the protocol tests with `cargo test`. They check the Rust EQ maths byte-for-byte against the original app, including its hard-coded factory-reset packets.
 
-## Build
+To cross-compile from Linux with mingw-w64:
 
 ```bash
-npm run build      # outputs a static site in dist/
-npm run preview    # serve the production build locally
+rustup target add x86_64-pc-windows-gnu
+cargo build --release --target x86_64-pc-windows-gnu \
+  --config 'target.x86_64-pc-windows-gnu.linker="x86_64-w64-mingw32-gcc"'
 ```
 
-The `dist/` folder is a fully static site that can be hosted anywhere.
+`.github/workflows/build.yml` builds the exe on GitHub Actions. `installer/WalkPlayEQ.iss` is an optional [Inno Setup](https://jrsoftware.org/isinfo.php) script that makes an installer with a Start-menu shortcut.
 
-## Remote hidws backend + HID log
+## Protocol notes
 
-[`public/hidws.js`](public/hidws.js) adds an optional **Remote** connection mode that talks to a [`hidws`](https://github.com/Ircama/hidws) WebSocket backend instead of (or in addition to) WebHID.
+These were reverse-engineered from the obfuscated web bundle:
 
-A **"hidws"** button and a **"Log"** button are present into the dashboard top bar, between the app's **Connect** button and the round user avatar:
+- Every message is HID output report `0x4B`.
+- **EQ band** `01 09 18 00 <band> 00 00` is followed by 20 bytes of biquad coefficients: b0, b1, b2, −a1, −a2, each a little-endian Q30 int32, designed for 96 kHz. After the coefficients come freq (u16), Q×256 (u16), gain×256 (i16), filter type, pre-gain and tag.
+- **Commit to RAM** is `01 0A 04 00 00 FF FF`. **Save to flash** is `01 01 00`.
+- **Pre-gain** is `01 03 02 00 <dB>`. **DAC filter** is `01 11 01 <1-5>`. **Work mode** is `01 1D 01 <0/1>`. **Gain mode** is `01 19 01 <0/1>`. **Balance** is `01 16 04 …`.
+- **Reads** are `80 0C` (firmware), `80 09 00` (EQ tag), `80 11` (filter), `80 1D` (work mode), `80 19` (gain mode) and `80 16 02 <ch> 00` (balance). Each answer arrives as an input report.
 
-- **hidws** — toggles the remote-connection panel:
-  - **Mode toggle** — `Local (WebHID)` (the browser's own WebHID, used by the app's "Connect" button) or `Remote (hidws)`.
-  - The app's **Connect** button reflects the active mode (`Connect local` / `Connect remote`).
-  - In **Remote** mode: backend URL (default `ws://localhost:9001`), **List devices**, a device selector and status.
-  - **Connect via hidws** — performs the whole remote connection (list → open) and hands the device to the app. When Remote mode is active, communication is forwarded over the WebSocket.
-- **Log** — opens a modal with the **HID interaction log**: timestamped TX/RX reports captured from **both** local (WebHID) and remote (hidws) sessions, with Clear / Copy / Close actions.
+### Differences from the web app
 
-The connection mode and backend URL persist in `localStorage` (`walkplay_conn_mode`, `walkplay_remote_url`).
+- The original high-shelf filter used the wrong fixed-point scale for CB chips (Q27 instead of Q30), which made the band about 18 dB too quiet. It also couldn't cut, because negative gain only flipped the polarity. The original low shelf ignored Q. Both shelves here use the standard RBJ cookbook formulas with Q, so AutoEQ imports come out as intended.
+- Peak, low-pass and high-pass match the original exactly.
+- Online features (WalkPlay account, cloud presets), the firmware updater and the remote `hidws` WebSocket mode aren't included.
+- The original also supports other chip families (KT02H20, KT0231H, KT1213, CB1100AU and CB1300D), which use different packet formats. Only the CB family is implemented here. You can watch an unsupported device's traffic in the HID log.
 
-## Notes
+## Disclaimer
 
-- **No login / no portal account**: the dashboard opens without login. The user (avatar) button allows optional login. The selected language is saved locally.
-- **WebHID**: a WebHID-capable browser (Chrome / Edge / Opera) and a connected WalkPlay device are required for local device control.
-- **hidws**: run the `hidws` daemon on a machine that has the device plugged in, then connect from the app via `ws://host:9001` (or `wss://`). Because GitHub Pages is HTTPS, a plain `ws://` LAN backend might be blocked by the browser as mixed content — use `ws://localhost:9001` (backend on this PC) or expose hidws over `wss://`, or open the app from `http://localhost` instead.
+This project isn't affiliated with WalkPlay or TTGK, and you use it at your own risk. Writing EQ data and settings to a device's flash is what the official app does too.
 
-## License
+## Credits
 
-The original WalkPlay web application and its assets are © their respective owners. This repository only vendors them for offline testing / study purposes; do not redistribute commercially.
-
-## Native Windows app (Rust)
-
-`walkplay-rs/` contains a native Rust port for Windows 11: an 8-band parametric EQ for CB-family WalkPlay dongles that talks to the device over USB HID, with no browser needed. See [walkplay-rs/README.md](walkplay-rs/README.md).
+The device protocol was reverse-engineered from the WalkPlay PEQ web app as packaged in [Ircama/walkplay](https://github.com/Ircama/walkplay). This project contains none of that code.
